@@ -1,0 +1,145 @@
+{
+  "id": "privacy-proxy",
+  "name": "Privacy Proxy",
+  "description": "Runtime PII redaction and reversible placeholder restore for custom model providers",
+  "providers": [
+    "*",
+    "codex",
+    "bailian",
+    "respyun",
+    "edu"
+  ],
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "debugToolRestore": {
+        "type": "boolean"
+      },
+      "inheritPrivacyPii": {
+        "type": "boolean"
+      },
+      "providerIncludeIds": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "providerExcludeIds": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "identifierKeys": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "detectors": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "secret": {
+            "type": "boolean"
+          },
+          "email": {
+            "type": "boolean"
+          },
+          "phone": {
+            "type": "boolean"
+          },
+          "identifier": {
+            "type": "boolean"
+          },
+          "paymentCard": {
+            "type": "boolean"
+          },
+          "nationalId": {
+            "type": "boolean"
+          }
+        }
+      },
+      "customPatterns": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "customLiterals": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "placeholderTtlMs": {
+        "type": "number"
+      },
+      "maxEntries": {
+        "type": "number"
+      },
+      "messagePlaceholderPolicy": {
+        "type": "string",
+        "enum": [
+          "scrub",
+          "passthrough"
+        ]
+      },
+      "sessionPersistencePolicy": {
+        "type": "string",
+        "enum": [
+          "scrub",
+          "placeholder",
+          "passthrough"
+        ]
+      },
+      "memoryPersistencePolicy": {
+        "type": "string",
+        "enum": [
+          "scrub",
+          "placeholder",
+          "passthrough"
+        ]
+      },
+      "defaultToolRestoreMode": {
+        "type": "string",
+        "enum": [
+          "restore",
+          "passthrough"
+        ]
+      },
+      "restoreAllowedTools": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "restorePassthroughTools": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "restoreAllowedMessageActions": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "restorePassthroughMessageActions": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "unresolvedPlaceholderPolicy": {
+        "type": "string",
+        "enum": [
+          "block",
+          "passthrough"
+        ]
+      }
+    }
+  }
+}
