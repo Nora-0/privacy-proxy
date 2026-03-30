@@ -83,6 +83,8 @@
         "type": "string",
         "enum": [
           "scrub",
+          "placeholder",
+          "restore",
           "passthrough"
         ]
       },

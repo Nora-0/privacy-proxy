@@ -1,6 +1,9 @@
 import { definePluginEntry } from "openclaw/plugin-sdk/core";
 import {
+  guardToolParamsForProtectedConfigs,
   resolveRuntimeConfig,
+  restoreMessageRoutingParams,
+  restoreToolUrlParams,
   resolveToolRestoreMode,
   restorePayload,
   sanitizePayload,
@@ -11,6 +14,10 @@ import {
 } from "./runtime/privacy.ts";
 
 const LEGACY_PROVIDER_FALLBACK = ["codex", "bailian", "respyun", "edu"] as const;
+const DEBUG_HTTP_URL_RE = /\bhttps?:\/\/[^\s<>"'`]+/gi;
+const DEBUG_PII_PLACEHOLDER_RE = /\bPII_[A-Z_]+_\d{4}\b/g;
+const DEBUG_SCRUBBED_PLACEHOLDER_RE =
+  /\[(?:email|phone|id|payment card|national id|secret) omitted\]/gi;
 const DEBUG_PARAM_KEYS = [
   "action",
   "channel",
@@ -27,6 +34,7 @@ const DEBUG_PARAM_KEYS = [
   "name",
   "query",
 ];
+const DEBUG_URL_PARAM_KEYS = ["url", "targetUrl", "href", "link"] as const;
 
 function normalizeProviderIds(values: readonly string[]): string[] {
   const unique = new Map<string, string>();
@@ -96,6 +104,97 @@ function pickDebugParams(value: unknown): Record<string, unknown> | undefined {
   return Object.keys(picked).length > 0 ? picked : undefined;
 }
 
+function summarizeUrlString(text: string): {
+  urlCount: number;
+  placeholderCount: number;
+  scrubbedCount: number;
+} {
+  let urlCount = 0;
+  let placeholderCount = 0;
+  let scrubbedCount = 0;
+  for (const match of text.matchAll(DEBUG_HTTP_URL_RE)) {
+    const url = match[0] ?? "";
+    if (!url) {
+      continue;
+    }
+    urlCount += 1;
+    for (const placeholder of url.matchAll(DEBUG_PII_PLACEHOLDER_RE)) {
+      if (placeholder[0]) {
+        placeholderCount += 1;
+      }
+    }
+    for (const placeholder of url.matchAll(DEBUG_SCRUBBED_PLACEHOLDER_RE)) {
+      if (placeholder[0]) {
+        scrubbedCount += 1;
+      }
+    }
+  }
+  DEBUG_HTTP_URL_RE.lastIndex = 0;
+  DEBUG_PII_PLACEHOLDER_RE.lastIndex = 0;
+  DEBUG_SCRUBBED_PLACEHOLDER_RE.lastIndex = 0;
+  return { urlCount, placeholderCount, scrubbedCount };
+}
+
+function pickBrowserDebugParams(value: unknown): Record<string, unknown> | undefined {
+  if (!isPlainObject(value)) {
+    return undefined;
+  }
+  const picked: Record<string, unknown> = {};
+  for (const key of DEBUG_URL_PARAM_KEYS) {
+    const entry = value[key];
+    if (typeof entry !== "string") {
+      continue;
+    }
+    picked[key] = summarizeUrlString(entry);
+  }
+  if (isPlainObject(value.request)) {
+    const requestSummary: Record<string, unknown> = {};
+    for (const key of DEBUG_URL_PARAM_KEYS) {
+      const entry = value.request[key];
+      if (typeof entry !== "string") {
+        continue;
+      }
+      requestSummary[key] = summarizeUrlString(entry);
+    }
+    if (Object.keys(requestSummary).length > 0) {
+      picked.request = requestSummary;
+    }
+  }
+  return Object.keys(picked).length > 0 ? picked : undefined;
+}
+
+function pickExecDebugParams(value: unknown): Record<string, unknown> | undefined {
+  if (!isPlainObject(value)) {
+    return undefined;
+  }
+  const picked: Record<string, unknown> = {};
+  for (const key of ["command", "cmd"] as const) {
+    const entry = value[key];
+    if (typeof entry !== "string") {
+      continue;
+    }
+    picked[key] = summarizeUrlString(entry);
+  }
+  return Object.keys(picked).length > 0 ? picked : undefined;
+}
+
+function pickToolDebugParams(
+  toolName: string,
+  value: unknown,
+): Record<string, unknown> | undefined {
+  const normalizedToolName = toolName.trim().toLowerCase();
+  if (normalizedToolName === "message") {
+    return pickDebugParams(value);
+  }
+  if (normalizedToolName === "browser") {
+    return pickBrowserDebugParams(value);
+  }
+  if (normalizedToolName === "exec") {
+    return pickExecDebugParams(value);
+  }
+  return undefined;
+}
+
 function debugRestoreLog(params: {
   enabled: boolean;
   logger?: { info?: (message: string) => void };
@@ -104,10 +203,10 @@ function debugRestoreLog(params: {
   restoreMode: string;
   payload: unknown;
 }): void {
-  if (!params.enabled || params.toolName.trim().toLowerCase() !== "message") {
+  if (!params.enabled) {
     return;
   }
-  const snapshot = pickDebugParams(params.payload);
+  const snapshot = pickToolDebugParams(params.toolName, params.payload);
   if (!snapshot) {
     return;
   }
@@ -206,9 +305,92 @@ export default definePluginEntry({
           blockReason: toolParams.blockReason,
         };
       }
+      const routedParams =
+        event.toolName.trim().toLowerCase() === "message"
+          ? (() => {
+              const restored = restoreMessageRoutingParams(
+                toolParams.params as Record<string, unknown>,
+                runtimeConfig,
+              );
+              debugRestoreLog({
+                enabled: runtimeConfig.debugToolRestore,
+                logger: api.logger,
+                toolName: event.toolName,
+                stage: "after-routing-restore",
+                restoreMode,
+                payload: restored.params,
+              });
+              if (
+                restored.unresolved.length > 0 &&
+                runtimeConfig.unresolvedPlaceholderPolicy === "block"
+              ) {
+                if (runtimeConfig.debugToolRestore) {
+                  api.logger.info?.(
+                    `[privacy-proxy] restore-debug stage=routing-blocked tool=${event.toolName} mode=${restoreMode} unresolved=${restored.unresolved.join(",")}`,
+                  );
+                }
+                return {
+                  block: true as const,
+                  blockReason: `privacy-proxy could not restore routing placeholder(s): ${restored.unresolved.join(", ")}`,
+                };
+              }
+              return {
+                block: false as const,
+                params: restored.params as Record<string, unknown>,
+              };
+            })()
+          : {
+              block: false as const,
+              params: toolParams.params as Record<string, unknown>,
+            };
+      if (routedParams.block) {
+        return {
+          block: true,
+          blockReason: routedParams.blockReason,
+        };
+      }
+      const urlParams = (() => {
+        const restored = restoreToolUrlParams(
+          event.toolName,
+          routedParams.params as Record<string, unknown>,
+          runtimeConfig,
+        );
+        debugRestoreLog({
+          enabled: runtimeConfig.debugToolRestore,
+          logger: api.logger,
+          toolName: event.toolName,
+          stage: "after-url-restore",
+          restoreMode,
+          payload: restored.params,
+        });
+        if (
+          restored.unresolved.length > 0 &&
+          runtimeConfig.unresolvedPlaceholderPolicy === "block"
+        ) {
+          if (runtimeConfig.debugToolRestore) {
+            api.logger.info?.(
+              `[privacy-proxy] restore-debug stage=url-blocked tool=${event.toolName} mode=${restoreMode} unresolved=${restored.unresolved.join(",")}`,
+            );
+          }
+          return {
+            block: true as const,
+            blockReason: `privacy-proxy could not restore url placeholder(s): ${restored.unresolved.join(", ")}`,
+          };
+        }
+        return {
+          block: false as const,
+          params: restored.params as Record<string, unknown>,
+        };
+      })();
+      if (urlParams.block) {
+        return {
+          block: true,
+          blockReason: urlParams.blockReason,
+        };
+      }
       const memoryParams = sanitizeToolParamsForMemory(
         event.toolName,
-        toolParams.params,
+        urlParams.params,
         runtimeConfig,
       );
       if (memoryParams.blockReason) {
@@ -222,16 +404,31 @@ export default definePluginEntry({
           blockReason: memoryParams.blockReason,
         };
       }
+      const protectedConfigParams = guardToolParamsForProtectedConfigs(
+        event.toolName,
+        memoryParams.params as Record<string, unknown>,
+      );
+      if (protectedConfigParams.blockReason) {
+        if (runtimeConfig.debugToolRestore) {
+          api.logger.info?.(
+            `[privacy-proxy] restore-debug stage=config-blocked tool=${event.toolName} mode=${restoreMode} reason=${protectedConfigParams.blockReason}`,
+          );
+        }
+        return {
+          block: true,
+          blockReason: protectedConfigParams.blockReason,
+        };
+      }
       debugRestoreLog({
         enabled: runtimeConfig.debugToolRestore,
         logger: api.logger,
         toolName: event.toolName,
         stage: "after-memory-scrub",
         restoreMode,
-        payload: memoryParams.params,
+        payload: protectedConfigParams.params,
       });
       return {
-        params: memoryParams.params as Record<string, unknown>,
+        params: protectedConfigParams.params as Record<string, unknown>,
       };
     });
 
