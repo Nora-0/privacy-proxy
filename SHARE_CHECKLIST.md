@@ -3,13 +3,11 @@
 ## ✅ 已完成的清理工作
 
 ### 1. 包名清理
-- [x] `package.json` 中的 `@nora/privacy-proxy` → `@openclaw/privacy-proxy`
+- [x] `package.json` 中已使用公开包名 `@openclaw/privacy-proxy`
 
 ### 2. 文档清理
-- [x] 设计文档中的路径: `/Users/nora` → `/home/user`
-- [x] 执行文档中的路径: `/Users/nora` → `/home/user`
-- [x] README 中的路径: `/Users/nora` → `/home/user`
-- [x] 维护者姓名: `Nora` → `OpenClaw Team`
+- [x] 文档中的本机绝对路径已替换为通用路径，如 `/home/user`
+- [x] 文档中的个人姓名已替换为团队或通用身份描述
 
 ## 🔍 隐私检查结果
 
@@ -76,11 +74,12 @@ git commit -m "Add Privacy Proxy plugin"
    - `openclaw.json` 配置文件
    - 任何包含真实 API Key 的文件
    - 会话历史和日志
+   - 开启 `debugToolRestore` 后产生的调试日志
 
 2. **分享前检查**:
    ```bash
    # 确认没有遗漏的隐私信息
-   grep -r "nora\|sk-\|api_key\|secret" extensions/privacy-proxy/
+   grep -r "sk-\|api_key\|secret\|/Users/" extensions/privacy-proxy/
    ```
 
 3. **测试环境**:
@@ -89,12 +88,13 @@ git commit -m "Add Privacy Proxy plugin"
 
 ## ✅ 分享就绪
 
-当前状态: **可以安全分享**
+当前状态: **代码与文档可分享，运行数据不可分享**
 
-所有隐私信息已清理，插件代码和文档可以安全分享给他人。
+当前目录中的插件代码和文档未发现真实凭据，可用于分享。
+但配置文件、会话历史、运行日志，以及开启 `debugToolRestore` 后产生的调试日志，不应对外分享。
 
 ---
 
 **检查日期**: 2026-03-24
 **检查状态**: ✅ 通过
-**安全等级**: 可以公开分享
+**安全等级**: 代码与文档可公开分享，运行数据需隔离
