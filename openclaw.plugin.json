@@ -16,9 +16,6 @@
       "debugToolRestore": {
         "type": "boolean"
       },
-      "inheritPrivacyPii": {
-        "type": "boolean"
-      },
       "providerIncludeIds": {
         "type": "array",
         "items": {
@@ -79,6 +76,30 @@
       "maxEntries": {
         "type": "number"
       },
+      "trace": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "filePath": {
+            "type": "string"
+          },
+          "summaryOnly": {
+            "type": "boolean"
+          },
+          "includeMessages": {
+            "type": "boolean"
+          },
+          "includeSystem": {
+            "type": "boolean"
+          },
+          "includeAssistantTexts": {
+            "type": "boolean"
+          }
+        }
+      },
       "messagePlaceholderPolicy": {
         "type": "string",
         "enum": [
@@ -87,6 +108,9 @@
           "restore",
           "passthrough"
         ]
+      },
+      "restoreDiscordOutboundMessages": {
+        "type": "boolean"
       },
       "sessionPersistencePolicy": {
         "type": "string",

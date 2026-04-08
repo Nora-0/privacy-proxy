@@ -3,6 +3,7 @@ const PHONE_RE = /(?<![A-Za-z0-9_])(?:\+?\d[\d\s().-]{6,}\d)(?![A-Za-z0-9_])/g;
 const PAYMENT_CARD_RE = /(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)/g;
 const NATIONAL_ID_RE = /(?<![A-Z0-9])\d{17}[\dXx](?![A-Z0-9])/g;
 const IDENTIFIER_VALUE_RE = /^\d{15,22}$/;
+const EXPLICIT_PII_LABEL_RE = /^[A-Za-z0-9_.-]+$/;
 const SECRET_ASSIGNMENT_RE =
   /(?<![\p{L}\p{N}_])["']?[A-Z0-9_.-]*(?:API[_-]?KEY|ACCESS[_-]?TOKEN|REFRESH[_-]?TOKEN|CLIENT[_-]?SECRET|CHANNEL[_-]?SECRET|WEBHOOK[_-]?SECRET|TOKEN|SECRET|PASSWORD|PASSWD)["']?\s*[:=]\s*(["']?)([^\s"'\\]+)\1/giu;
 const SECRET_CLI_FLAG_RE = /--(?:api[-_]?key|token|secret|password|passwd)\s+(["']?)([^\s"']+)\1/gi;
@@ -41,6 +42,38 @@ const MESSAGE_ROUTING_KEY_SET = new Set([
   "role_ids",
 ]);
 const TOOL_URL_KEY_SET = new Set(["url", "target_url", "href", "link"]);
+const EXPLICIT_PHONE_KEYS = new Set(
+  ["phone", "phone_number", "mobile", "mobile_phone", "telephone", "tel"].map((entry) =>
+    normalizeStructuredKey(entry),
+  ),
+);
+const EXPLICIT_EMAIL_KEYS = new Set(
+  ["email", "email_address", "mail"].map((entry) => normalizeStructuredKey(entry)),
+);
+const EXPLICIT_NATIONAL_ID_KEYS = new Set(
+  ["national_id", "nationalid", "id_card", "id_number"].map((entry) =>
+    normalizeStructuredKey(entry),
+  ),
+);
+const EXPLICIT_PAYMENT_CARD_KEYS = new Set(
+  ["payment_card", "card_number", "bank_card", "credit_card", "debit_card"].map((entry) =>
+    normalizeStructuredKey(entry),
+  ),
+);
+const EXPLICIT_SECRET_KEYS = new Set(
+  [
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "password",
+    "passwd",
+    "webhook_secret",
+    "client_secret",
+    "access_token",
+    "refresh_token",
+  ].map((entry) => normalizeStructuredKey(entry)),
+);
 
 const SECRET_RAW_PATTERNS: ReadonlyArray<{ regex: RegExp; captureGroup?: number }> = [
   { regex: /\b(sk-[A-Za-z0-9_-]{8,})\b/g, captureGroup: 1 },
@@ -115,6 +148,16 @@ type Match = {
   start: number;
   end: number;
   value: string;
+  labels?: string[];
+};
+
+type ExplicitPiiMarker = {
+  start: number;
+  end: number;
+  key: string;
+  normalizedKey: string;
+  value: string;
+  kind: PiiKind;
 };
 
 type TextRange = {
@@ -127,6 +170,12 @@ type Replacement = {
   real: string;
   placeholder: string;
   updatedAt: number;
+  labels?: string[];
+};
+
+type ReplacementScope = {
+  sessionKey?: string;
+  sessionId?: string;
 };
 
 type PersistencePolicy = "scrub" | "placeholder" | "passthrough";
@@ -134,10 +183,19 @@ type ToolRestoreMode = "restore" | "passthrough";
 type MessagePlaceholderPolicy = "scrub" | "placeholder" | "passthrough" | "restore";
 
 const DEFAULT_RESTORE_ALLOWED_TOOLS = ["write", "edit", "apply_patch"] as const;
+const MAX_SCOPED_REPLACEMENT_STATES = 256;
+const DEFAULT_REPLACEMENT_COUNTERS: Record<PiiKind, number> = {
+  secret: 0,
+  email: 0,
+  phone: 0,
+  identifier: 0,
+  paymentCard: 0,
+  nationalId: 0,
+  literal: 0,
+};
 
 export type PrivacyProxyConfig = {
   debugToolRestore?: boolean;
-  inheritPrivacyPii?: boolean;
   providerIncludeIds?: string[];
   providerExcludeIds?: string[];
   identifierKeys?: string[];
@@ -148,6 +206,7 @@ export type PrivacyProxyConfig = {
   maxEntries?: number;
   unresolvedPlaceholderPolicy?: "block" | "passthrough";
   messagePlaceholderPolicy?: MessagePlaceholderPolicy;
+  restoreDiscordOutboundMessages?: boolean;
   sessionPersistencePolicy?: PersistencePolicy;
   memoryPersistencePolicy?: PersistencePolicy;
   defaultToolRestoreMode?: ToolRestoreMode;
@@ -155,12 +214,22 @@ export type PrivacyProxyConfig = {
   restorePassthroughTools?: string[];
   restoreAllowedMessageActions?: string[];
   restorePassthroughMessageActions?: string[];
+  trace?: {
+    enabled?: boolean;
+    filePath?: string;
+    summaryOnly?: boolean;
+    includeMessages?: boolean;
+    includeSystem?: boolean;
+    includeAssistantTexts?: boolean;
+  };
 };
 
 type ReplacementState = {
   byReal: Map<string, Replacement>;
   byPlaceholder: Map<string, Replacement>;
+  byLabel: Map<string, Replacement>;
   counters: Record<PiiKind, number>;
+  updatedAt: number;
 };
 
 type RuntimeConfig = {
@@ -174,6 +243,7 @@ type RuntimeConfig = {
   maxEntries: number;
   unresolvedPlaceholderPolicy: "block" | "passthrough";
   messagePlaceholderPolicy: MessagePlaceholderPolicy;
+  restoreDiscordOutboundMessages: boolean;
   sessionPersistencePolicy: PersistencePolicy;
   memoryPersistencePolicy: PersistencePolicy;
   defaultToolRestoreMode: ToolRestoreMode;
@@ -201,6 +271,7 @@ const DEFAULT_CONFIG: RuntimeConfig = {
   maxEntries: 2048,
   unresolvedPlaceholderPolicy: "block",
   messagePlaceholderPolicy: "scrub",
+  restoreDiscordOutboundMessages: true,
   sessionPersistencePolicy: "scrub",
   memoryPersistencePolicy: "scrub",
   defaultToolRestoreMode: "passthrough",
@@ -210,19 +281,18 @@ const DEFAULT_CONFIG: RuntimeConfig = {
   restorePassthroughMessageActions: new Set(),
 };
 
-const replacementState: ReplacementState = {
-  byReal: new Map(),
-  byPlaceholder: new Map(),
-  counters: {
-    secret: 0,
-    email: 0,
-    phone: 0,
-    identifier: 0,
-    paymentCard: 0,
-    nationalId: 0,
-    literal: 0,
-  },
-};
+const globalReplacementState = createReplacementState();
+const scopedReplacementStates = new Map<string, ReplacementState>();
+
+function createReplacementState(): ReplacementState {
+  return {
+    byReal: new Map(),
+    byPlaceholder: new Map(),
+    byLabel: new Map(),
+    counters: { ...DEFAULT_REPLACEMENT_COUNTERS },
+    updatedAt: Date.now(),
+  };
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (!value || typeof value !== "object") {
@@ -258,6 +328,353 @@ function normalizeDigits(value: string): string {
   return value.replace(/\D/g, "");
 }
 
+function isWhitespaceChar(value: string): boolean {
+  return /\s/.test(value);
+}
+
+function isExplicitValueDelimiter(value: string): boolean {
+  return /[，,；;。！？!?、]/.test(value);
+}
+
+function isFullRegexMatch(value: string, regex: RegExp): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return false;
+  }
+  const match = cloneRegex(regex).exec(trimmed);
+  return Boolean(match && match.index === 0 && match[0] === trimmed);
+}
+
+function isSinglePlaceholderToken(value: string): boolean {
+  return isFullRegexMatch(value, PII_PLACEHOLDER_RE);
+}
+
+function isSingleScrubbedPlaceholder(value: string): boolean {
+  return isFullRegexMatch(value, SCRUBBED_PLACEHOLDER_RE);
+}
+
+function isIdentifierLikeKey(value: string): boolean {
+  return (
+    value === "id" ||
+    value === "ids" ||
+    value.endsWith("_id") ||
+    value.endsWith("_ids") ||
+    value.endsWith("_identifier") ||
+    value.endsWith("_identifiers")
+  );
+}
+
+function detectExplicitPiiKind(key: string, value: string): PiiKind {
+  if (EXPLICIT_PHONE_KEYS.has(key)) {
+    return "phone";
+  }
+  if (EXPLICIT_EMAIL_KEYS.has(key)) {
+    return "email";
+  }
+  if (EXPLICIT_NATIONAL_ID_KEYS.has(key)) {
+    return "nationalId";
+  }
+  if (EXPLICIT_PAYMENT_CARD_KEYS.has(key)) {
+    return "paymentCard";
+  }
+  if (EXPLICIT_SECRET_KEYS.has(key)) {
+    return "secret";
+  }
+  if (isIdentifierLikeKey(key)) {
+    return "identifier";
+  }
+
+  if (isFullRegexMatch(value, EMAIL_RE)) {
+    return "email";
+  }
+  if (isFullRegexMatch(value, NATIONAL_ID_RE)) {
+    return "nationalId";
+  }
+  if (isIdentifierValue(value)) {
+    return "identifier";
+  }
+  if (passesLuhn(value) && isFullRegexMatch(value, PAYMENT_CARD_RE)) {
+    return "paymentCard";
+  }
+  return "secret";
+}
+
+function parseExplicitPiiMarkers(text: string): ExplicitPiiMarker[] {
+  const markers: ExplicitPiiMarker[] = [];
+  let searchFrom = 0;
+
+  while (searchFrom < text.length) {
+    const start = text.indexOf("PII[", searchFrom);
+    if (start < 0) {
+      break;
+    }
+    searchFrom = start + 4;
+
+    const previous = start > 0 ? text[start - 1] : "";
+    if (previous && /[A-Za-z0-9_]/.test(previous)) {
+      continue;
+    }
+
+    const labelEnd = text.indexOf("]", start + 4);
+    if (labelEnd < 0) {
+      continue;
+    }
+
+    const key = text.slice(start + 4, labelEnd).trim();
+    if (!key || !EXPLICIT_PII_LABEL_RE.test(key)) {
+      continue;
+    }
+    const normalizedKey = normalizeStructuredKey(key);
+    if (!normalizedKey) {
+      continue;
+    }
+
+    let cursor = labelEnd + 1;
+    while (cursor < text.length && isWhitespaceChar(text[cursor] ?? "")) {
+      cursor += 1;
+    }
+    if ((text[cursor] ?? "") !== "=") {
+      continue;
+    }
+    cursor += 1;
+    while (cursor < text.length && isWhitespaceChar(text[cursor] ?? "")) {
+      cursor += 1;
+    }
+    if (cursor >= text.length) {
+      continue;
+    }
+
+    let value = "";
+    let end = cursor;
+    const starter = text[cursor] ?? "";
+    if (starter === '"' || starter === "'") {
+      let quoteIndex = cursor + 1;
+      let escaped = false;
+      while (quoteIndex < text.length) {
+        const next = text[quoteIndex] ?? "";
+        if (!escaped && next === starter) {
+          value = text.slice(cursor + 1, quoteIndex);
+          end = quoteIndex + 1;
+          break;
+        }
+        if (!escaped && next === "\\") {
+          escaped = true;
+        } else {
+          escaped = false;
+        }
+        quoteIndex += 1;
+      }
+      if (end === cursor) {
+        continue;
+      }
+    } else {
+      end = cursor;
+      while (
+        end < text.length &&
+        !isWhitespaceChar(text[end] ?? "") &&
+        !isExplicitValueDelimiter(text[end] ?? "")
+      ) {
+        end += 1;
+      }
+      value = text.slice(cursor, end);
+    }
+
+    if (!value) {
+      continue;
+    }
+
+    markers.push({
+      start,
+      end,
+      key,
+      normalizedKey,
+      value,
+      kind: detectExplicitPiiKind(normalizedKey, value),
+    });
+    searchFrom = end;
+  }
+
+  return markers;
+}
+
+function transformExplicitPiiMarkers(
+  text: string,
+  transform: (marker: ExplicitPiiMarker) => string,
+): string {
+  const markers = parseExplicitPiiMarkers(text);
+  if (markers.length === 0) {
+    return text;
+  }
+
+  let cursor = 0;
+  let output = "";
+  for (const marker of markers) {
+    if (marker.start < cursor) {
+      continue;
+    }
+    output += text.slice(cursor, marker.start);
+    output += transform(marker);
+    cursor = marker.end;
+  }
+  output += text.slice(cursor);
+  return output;
+}
+
+function resolveScopeKeys(scope?: ReplacementScope): string[] {
+  const keys: string[] = [];
+  const sessionKey = scope?.sessionKey?.trim();
+  if (sessionKey) {
+    keys.push(`key:${sessionKey}`);
+  }
+  const sessionId = scope?.sessionId?.trim();
+  if (sessionId) {
+    keys.push(`id:${sessionId}`);
+  }
+  return [...new Set(keys)];
+}
+
+function touchReplacementState(state: ReplacementState): void {
+  state.updatedAt = Date.now();
+}
+
+function ensureScopedReplacementState(scopeKey: string): ReplacementState {
+  const existing = scopedReplacementStates.get(scopeKey);
+  if (existing) {
+    touchReplacementState(existing);
+    return existing;
+  }
+  const created = createReplacementState();
+  scopedReplacementStates.set(scopeKey, created);
+  if (scopedReplacementStates.size > MAX_SCOPED_REPLACEMENT_STATES) {
+    const oldest = scopedReplacementStates.keys().next().value;
+    if (oldest) {
+      scopedReplacementStates.delete(oldest);
+    }
+  }
+  return created;
+}
+
+function getScopedReplacementStatesForWrite(scope?: ReplacementScope): ReplacementState[] {
+  const scopeKeys = resolveScopeKeys(scope);
+  if (scopeKeys.length === 0) {
+    return [];
+  }
+  return scopeKeys.map((scopeKey) => ensureScopedReplacementState(scopeKey));
+}
+
+function getScopedReplacementStatesForRead(scope?: ReplacementScope): ReplacementState[] {
+  const states: ReplacementState[] = [];
+  for (const scopeKey of resolveScopeKeys(scope)) {
+    const state = scopedReplacementStates.get(scopeKey);
+    if (!state) {
+      continue;
+    }
+    touchReplacementState(state);
+    states.push(state);
+  }
+  return states;
+}
+
+function clearRealEntryAcrossStates(states: readonly ReplacementState[], real: string): void {
+  for (const state of states) {
+    const existing = state.byReal.get(real);
+    if (!existing) {
+      continue;
+    }
+    state.byReal.delete(real);
+    state.byPlaceholder.delete(existing.placeholder);
+    if (existing.labels) {
+      for (const label of existing.labels) {
+        const mapped = state.byLabel.get(label);
+        if (mapped?.placeholder === existing.placeholder) {
+          state.byLabel.delete(label);
+        }
+      }
+    }
+    touchReplacementState(state);
+  }
+}
+
+function syncReplacementToStates(
+  replacement: Replacement,
+  states: readonly ReplacementState[],
+): void {
+  for (const state of states) {
+    const previous = state.byReal.get(replacement.real);
+    if (previous && previous.placeholder !== replacement.placeholder) {
+      state.byPlaceholder.delete(previous.placeholder);
+      if (previous.labels) {
+        for (const label of previous.labels) {
+          const mapped = state.byLabel.get(label);
+          if (mapped?.placeholder === previous.placeholder) {
+            state.byLabel.delete(label);
+          }
+        }
+      }
+    }
+    state.byReal.set(replacement.real, replacement);
+    state.byPlaceholder.set(replacement.placeholder, replacement);
+    if (replacement.labels) {
+      for (const label of replacement.labels) {
+        state.byLabel.set(label, replacement);
+      }
+    }
+    touchReplacementState(state);
+  }
+}
+
+function findReplacementByPlaceholder(
+  placeholder: string,
+  states: readonly ReplacementState[],
+): Replacement | undefined {
+  for (const state of states) {
+    const entry = state.byPlaceholder.get(placeholder);
+    if (entry) {
+      return entry;
+    }
+  }
+  return undefined;
+}
+
+function findLabelBasedIdentifierFallback(
+  text: string,
+  placeholderOffset: number,
+  states: readonly ReplacementState[],
+): Replacement | undefined {
+  const snippetStart = Math.max(0, placeholderOffset - 120);
+  const snippetEnd = Math.min(text.length, placeholderOffset + 40);
+  const snippet = text.slice(snippetStart, snippetEnd).toLowerCase();
+  const candidates = new Map<string, { replacement: Replacement; distance: number }>();
+  for (const state of states) {
+    for (const [label, replacement] of state.byLabel) {
+      if (!label || label === "id" || label === "ids") {
+        continue;
+      }
+      const found = snippet.lastIndexOf(label.toLowerCase());
+      if (found < 0) {
+        continue;
+      }
+      const absoluteIndex = snippetStart + found;
+      const distance = Math.abs(placeholderOffset - absoluteIndex);
+      const existing = candidates.get(replacement.real);
+      if (!existing || distance < existing.distance) {
+        candidates.set(replacement.real, { replacement, distance });
+      }
+    }
+  }
+  const ranked = [...candidates.values()].sort((left, right) => left.distance - right.distance);
+  if (ranked.length === 0) {
+    return undefined;
+  }
+  if (ranked.length === 1) {
+    return ranked[0].replacement;
+  }
+  if (ranked[0].distance !== ranked[1].distance) {
+    return ranked[0].replacement;
+  }
+  return undefined;
+}
+
 function normalizeStructuredKey(value: string): string {
   return value
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
@@ -281,13 +698,47 @@ function buildIdentifierAssignmentRegex(values: Iterable<string>): RegExp | null
     .map((label) => label.split("_").map((part) => escapeRegex(part)).join("[_\\s-]?"))
     .join("|");
   return new RegExp(
-    `(?<![\\p{L}\\p{N}_])["']?(?:${source})["']?\\s*[:=]\\s*(["']?)(\\d{15,22})\\1`,
+    `(?<![\\p{L}\\p{N}_])["']?((?:${source}))["']?\\s*[:=]\\s*(["']?)(\\d{15,22})\\2`,
     "giu",
   );
 }
 
 function isIdentifierValue(value: string): boolean {
   return IDENTIFIER_VALUE_RE.test(value.trim());
+}
+
+function buildIdentifierLabelHints(values: readonly string[] | undefined): string[] | undefined {
+  if (!values || values.length === 0) {
+    return undefined;
+  }
+  const normalized = new Set<string>();
+  for (const value of values) {
+    const next = normalizeStructuredKey(value);
+    if (!next) {
+      continue;
+    }
+    normalized.add(next);
+    normalized.add(next.replace(/_/g, ""));
+  }
+  return normalized.size > 0 ? [...normalized] : undefined;
+}
+
+function mergeIdentifierLabelHints(
+  existing: readonly string[] | undefined,
+  incoming: readonly string[] | undefined,
+): string[] | undefined {
+  const merged = new Set<string>();
+  for (const value of existing ?? []) {
+    if (value) {
+      merged.add(value);
+    }
+  }
+  for (const value of incoming ?? []) {
+    if (value) {
+      merged.add(value);
+    }
+  }
+  return merged.size > 0 ? [...merged] : undefined;
 }
 
 function passesLuhn(value: string): boolean {
@@ -314,62 +765,85 @@ function passesLuhn(value: string): boolean {
   return sum % 10 === 0;
 }
 
-function nextPlaceholder(kind: PiiKind): string {
-  replacementState.counters[kind] += 1;
-  return `PII_${kind.toUpperCase()}_${String(replacementState.counters[kind]).padStart(4, "0")}`;
+function nextPlaceholder(state: ReplacementState, kind: PiiKind): string {
+  state.counters[kind] += 1;
+  touchReplacementState(state);
+  return `PII_${kind.toUpperCase()}_${String(state.counters[kind]).padStart(4, "0")}`;
 }
 
-function pruneExpired(config: RuntimeConfig): void {
+function pruneExpired(state: ReplacementState, config: RuntimeConfig): void {
   const cutoff = Date.now() - config.placeholderTtlMs;
-  for (const [real, entry] of replacementState.byReal) {
+  for (const [real, entry] of state.byReal) {
     if (entry.updatedAt >= cutoff) {
       continue;
     }
-    replacementState.byReal.delete(real);
-    replacementState.byPlaceholder.delete(entry.placeholder);
+    state.byReal.delete(real);
+    state.byPlaceholder.delete(entry.placeholder);
   }
-  while (replacementState.byReal.size > config.maxEntries) {
-    const oldest = replacementState.byReal.keys().next().value;
+  while (state.byReal.size > config.maxEntries) {
+    const oldest = state.byReal.keys().next().value;
     if (!oldest) {
       break;
     }
-    const entry = replacementState.byReal.get(oldest);
-    replacementState.byReal.delete(oldest);
+    const entry = state.byReal.get(oldest);
+    state.byReal.delete(oldest);
     if (entry) {
-      replacementState.byPlaceholder.delete(entry.placeholder);
+      state.byPlaceholder.delete(entry.placeholder);
     }
   }
+  touchReplacementState(state);
 }
 
-function ensureReplacement(kind: PiiKind, real: string, config: RuntimeConfig): Replacement {
-  pruneExpired(config);
-  const existing = replacementState.byReal.get(real);
+function ensureReplacement(
+  kind: PiiKind,
+  real: string,
+  config: RuntimeConfig,
+  scope?: ReplacementScope,
+  labels?: string[],
+): Replacement {
+  pruneExpired(globalReplacementState, config);
+  const scopedStates = getScopedReplacementStatesForWrite(scope);
+  for (const state of scopedStates) {
+    pruneExpired(state, config);
+  }
+  const mergedLabels = buildIdentifierLabelHints(labels);
+  const existing = globalReplacementState.byReal.get(real);
   if (existing) {
     if (matchPriority(existing.kind) <= matchPriority(kind)) {
       existing.updatedAt = Date.now();
-      replacementState.byPlaceholder.set(existing.placeholder, existing);
+      existing.labels = mergeIdentifierLabelHints(existing.labels, mergedLabels);
+      globalReplacementState.byPlaceholder.set(existing.placeholder, existing);
+      touchReplacementState(globalReplacementState);
+      syncReplacementToStates(existing, scopedStates);
       return existing;
     }
+    clearRealEntryAcrossStates([globalReplacementState, ...scopedStates], real);
     const upgraded: Replacement = {
       kind,
       real,
-      placeholder: nextPlaceholder(kind),
+      placeholder: nextPlaceholder(globalReplacementState, kind),
       updatedAt: Date.now(),
+      labels: mergedLabels,
     };
-    replacementState.byReal.set(real, upgraded);
-    replacementState.byPlaceholder.set(upgraded.placeholder, upgraded);
-    pruneExpired(config);
+    syncReplacementToStates(upgraded, [globalReplacementState, ...scopedStates]);
+    pruneExpired(globalReplacementState, config);
+    for (const state of scopedStates) {
+      pruneExpired(state, config);
+    }
     return upgraded;
   }
   const created: Replacement = {
     kind,
     real,
-    placeholder: nextPlaceholder(kind),
+    placeholder: nextPlaceholder(globalReplacementState, kind),
     updatedAt: Date.now(),
+    labels: mergedLabels,
   };
-  replacementState.byReal.set(real, created);
-  replacementState.byPlaceholder.set(created.placeholder, created);
-  pruneExpired(config);
+  syncReplacementToStates(created, [globalReplacementState, ...scopedStates]);
+  pruneExpired(globalReplacementState, config);
+  for (const state of scopedStates) {
+    pruneExpired(state, config);
+  }
   return created;
 }
 
@@ -397,9 +871,10 @@ function redactMatch(
   match: Match,
   config: RuntimeConfig,
   policy: PersistencePolicy,
+  scope?: ReplacementScope,
 ): string {
   if (policy === "placeholder") {
-    return ensureReplacement(match.kind, match.value, config).placeholder;
+    return ensureReplacement(match.kind, match.value, config, scope, match.labels).placeholder;
   }
   switch (match.kind) {
     case "email":
@@ -454,6 +929,22 @@ function addMatch(matches: Match[], match: Match): void {
 function collectHttpUrlRanges(text: string): TextRange[] {
   const ranges: TextRange[] = [];
   for (const match of text.matchAll(cloneRegex(HTTP_URL_RE))) {
+    const value = match[0] ?? "";
+    const start = match.index ?? -1;
+    if (start < 0 || !value) {
+      continue;
+    }
+    ranges.push({
+      start,
+      end: start + value.length,
+    });
+  }
+  return ranges;
+}
+
+function collectRegexRanges(text: string, regex: RegExp): TextRange[] {
+  const ranges: TextRange[] = [];
+  for (const match of text.matchAll(cloneRegex(regex))) {
     const value = match[0] ?? "";
     const start = match.index ?? -1;
     if (start < 0 || !value) {
@@ -544,7 +1035,12 @@ function collectCaptureMatches(
   }
 }
 
-function collectLiteralMatches(text: string, literals: string[], matches: Match[]): void {
+function collectLiteralMatches(
+  text: string,
+  literals: string[],
+  matches: Match[],
+  skipRanges?: readonly TextRange[],
+): void {
   for (const literal of literals) {
     if (!literal) {
       continue;
@@ -554,6 +1050,10 @@ function collectLiteralMatches(text: string, literals: string[], matches: Match[
       const found = text.indexOf(literal, offset);
       if (found < 0) {
         break;
+      }
+      if (isWithinRanges(found, found + literal.length, skipRanges)) {
+        offset = found + literal.length;
+        continue;
       }
       addMatch(matches, {
         kind: "literal",
@@ -591,18 +1091,34 @@ function collectIdentifierMatches(
         start,
         end: start + trimmed.length,
         value: trimmed,
+        labels: buildIdentifierLabelHints([context.key]),
       });
     }
   }
   if (config.identifierAssignmentRegex) {
-    collectCaptureMatches(
-      text,
-      config.identifierAssignmentRegex,
-      2,
-      "identifier",
-      matches,
-      skipRanges,
-    );
+    for (const match of text.matchAll(cloneRegex(config.identifierAssignmentRegex))) {
+      const full = match[0] ?? "";
+      const label = match[1] ?? "";
+      const value = match[3] ?? "";
+      const start = match.index ?? -1;
+      if (start < 0 || !full || !value) {
+        continue;
+      }
+      const relative = full.lastIndexOf(value);
+      if (relative < 0) {
+        continue;
+      }
+      if (isWithinRanges(start + relative, start + relative + value.length, skipRanges)) {
+        continue;
+      }
+      addMatch(matches, {
+        kind: "identifier",
+        start: start + relative,
+        end: start + relative + value.length,
+        value,
+        labels: buildIdentifierLabelHints([label]),
+      });
+    }
   }
 }
 
@@ -658,11 +1174,15 @@ function buildMatches(
 ): Match[] {
   const matches: Match[] = [];
   const httpUrlRanges = collectHttpUrlRanges(text);
+  const protectedRanges = [
+    ...collectRegexRanges(text, PII_PLACEHOLDER_RE),
+    ...collectRegexRanges(text, SCRUBBED_PLACEHOLDER_RE),
+  ];
   if (config.detectors.email) {
-    collectDirectMatches(text, EMAIL_RE, "email", matches);
+    collectDirectMatches(text, EMAIL_RE, "email", matches, protectedRanges);
   }
   if (config.detectors.identifier) {
-    collectIdentifierMatches(text, context, config, matches);
+    collectIdentifierMatches(text, context, config, matches, protectedRanges);
   }
   if (config.detectors.phone) {
     for (const match of text.matchAll(cloneRegex(PHONE_RE))) {
@@ -672,6 +1192,7 @@ function buildMatches(
         continue;
       }
       if (
+        isWithinRanges(start, start + value.length, protectedRanges) ||
         shouldSkipUrlNumericIdentifierMatch(
           start,
           start + value.length,
@@ -697,6 +1218,7 @@ function buildMatches(
         continue;
       }
       if (
+        isWithinRanges(start, start + value.length, protectedRanges) ||
         shouldSkipUrlNumericIdentifierMatch(
           start,
           start + value.length,
@@ -722,6 +1244,7 @@ function buildMatches(
         continue;
       }
       if (
+        isWithinRanges(start, start + value.length, protectedRanges) ||
         shouldSkipUrlNumericIdentifierMatch(
           start,
           start + value.length,
@@ -740,57 +1263,101 @@ function buildMatches(
     }
   }
   if (config.detectors.secret) {
-    collectCaptureMatches(text, SECRET_ASSIGNMENT_RE, 2, "secret", matches);
-    collectCaptureMatches(text, SECRET_CLI_FLAG_RE, 2, "secret", matches);
-    collectCaptureMatches(text, SECRET_AUTHORIZATION_BEARER_RE, 1, "secret", matches);
-    collectCaptureMatches(text, SECRET_BEARER_RE, 1, "secret", matches);
-    collectCaptureMatches(text, SECRET_JWT_RE, 1, "secret", matches);
-    collectDirectMatches(text, SECRET_PEM_BLOCK_RE, "secret", matches);
+    collectCaptureMatches(text, SECRET_ASSIGNMENT_RE, 2, "secret", matches, protectedRanges);
+    collectCaptureMatches(text, SECRET_CLI_FLAG_RE, 2, "secret", matches, protectedRanges);
+    collectCaptureMatches(
+      text,
+      SECRET_AUTHORIZATION_BEARER_RE,
+      1,
+      "secret",
+      matches,
+      protectedRanges,
+    );
+    collectCaptureMatches(text, SECRET_BEARER_RE, 1, "secret", matches, protectedRanges);
+    collectCaptureMatches(text, SECRET_JWT_RE, 1, "secret", matches, protectedRanges);
+    collectDirectMatches(text, SECRET_PEM_BLOCK_RE, "secret", matches, protectedRanges);
     for (const rawPattern of SECRET_RAW_PATTERNS) {
       if (rawPattern.captureGroup) {
-        collectCaptureMatches(text, rawPattern.regex, rawPattern.captureGroup, "secret", matches);
+        collectCaptureMatches(
+          text,
+          rawPattern.regex,
+          rawPattern.captureGroup,
+          "secret",
+          matches,
+          protectedRanges,
+        );
       } else {
-        collectDirectMatches(text, rawPattern.regex, "secret", matches);
+        collectDirectMatches(text, rawPattern.regex, "secret", matches, protectedRanges);
       }
     }
     for (const pattern of config.customPatterns) {
-      collectDirectMatches(text, pattern, "secret", matches);
+      collectDirectMatches(text, pattern, "secret", matches, protectedRanges);
     }
   }
-  collectLiteralMatches(text, config.customLiterals, matches);
+  collectLiteralMatches(text, config.customLiterals, matches, protectedRanges);
   return selectMatches(matches);
 }
 
 function sanitizeText(
   text: string,
   config: RuntimeConfig,
+  scope?: ReplacementScope,
   context?: StringTransformContext,
 ): string {
   if (!text) {
     return text;
   }
-  const matches = buildMatches(text, config, context);
+  const normalizedText = transformExplicitPiiMarkers(text, (marker) => {
+    if (isSinglePlaceholderToken(marker.value) || isSingleScrubbedPlaceholder(marker.value)) {
+      return `${marker.normalizedKey}=${marker.value}`;
+    }
+    const placeholder = ensureReplacement(
+      marker.kind,
+      marker.value,
+      config,
+      scope,
+      [marker.key, marker.normalizedKey],
+    ).placeholder;
+    return `${marker.normalizedKey}=${placeholder}`;
+  });
+  const matches = buildMatches(normalizedText, config, context);
   return redactWithMatches(
-    text,
+    normalizedText,
     matches,
-    (match) => ensureReplacement(match.kind, match.value, config).placeholder,
+    (match) => ensureReplacement(match.kind, match.value, config, scope, match.labels).placeholder,
   );
 }
 
-function restoreText(text: string, config: RuntimeConfig): { value: string; unresolved: string[] } {
+function restoreText(
+  text: string,
+  config: RuntimeConfig,
+  scope?: ReplacementScope,
+): { value: string; unresolved: string[] } {
   if (!text) {
     return { value: text, unresolved: [] };
   }
-  pruneExpired(config);
+  const scopedStates = getScopedReplacementStatesForRead(scope);
+  for (const state of scopedStates) {
+    pruneExpired(state, config);
+  }
+  pruneExpired(globalReplacementState, config);
   const unresolved = new Set<string>();
-  const restored = text.replace(PII_PLACEHOLDER_RE, (placeholder) => {
-    const entry = replacementState.byPlaceholder.get(placeholder);
+  const restored = text.replace(PII_PLACEHOLDER_RE, (placeholder, offset) => {
+    const entry =
+      findReplacementByPlaceholder(placeholder, scopedStates) ??
+      globalReplacementState.byPlaceholder.get(placeholder) ??
+      (placeholder.startsWith("PII_IDENTIFIER_")
+        ? findLabelBasedIdentifierFallback(text, Number(offset ?? 0), [
+            ...scopedStates,
+            globalReplacementState,
+          ])
+        : undefined);
     if (!entry) {
       unresolved.add(placeholder);
       return placeholder;
     }
     entry.updatedAt = Date.now();
-    replacementState.byReal.set(entry.real, entry);
+    syncReplacementToStates(entry, [globalReplacementState, ...scopedStates]);
     return entry.real;
   });
   return { value: restored, unresolved: [...unresolved] };
@@ -857,10 +1424,6 @@ function mapStructuredStrings(
 
 export function resolveRuntimeConfig(params: {
   pluginConfig?: PrivacyProxyConfig | null;
-  privacyPii?: {
-    detectors?: Partial<Record<"email" | "phone" | "paymentCard" | "nationalId", boolean>>;
-    customLiterals?: string[];
-  } | null;
 }): RuntimeConfig {
   const next: RuntimeConfig = {
     ...DEFAULT_CONFIG,
@@ -877,24 +1440,6 @@ export function resolveRuntimeConfig(params: {
 
   if (typeof params.pluginConfig?.debugToolRestore === "boolean") {
     next.debugToolRestore = params.pluginConfig.debugToolRestore;
-  }
-
-  const inheritPrivacy = params.pluginConfig?.inheritPrivacyPii !== false;
-  if (inheritPrivacy && params.privacyPii?.detectors) {
-    for (const key of ["email", "phone", "paymentCard", "nationalId"] as const) {
-      const raw = params.privacyPii.detectors[key];
-      if (typeof raw === "boolean") {
-        next.detectors[key] = raw;
-      }
-    }
-  }
-
-  if (inheritPrivacy && Array.isArray(params.privacyPii?.customLiterals)) {
-    next.customLiterals.push(
-      ...params.privacyPii.customLiterals.filter(
-        (entry): entry is string => typeof entry === "string" && entry.trim().length > 0,
-      ),
-    );
   }
 
   if (params.pluginConfig?.detectors) {
@@ -964,6 +1509,9 @@ export function resolveRuntimeConfig(params: {
   ) {
     next.messagePlaceholderPolicy = params.pluginConfig.messagePlaceholderPolicy;
   }
+  if (typeof params.pluginConfig?.restoreDiscordOutboundMessages === "boolean") {
+    next.restoreDiscordOutboundMessages = params.pluginConfig.restoreDiscordOutboundMessages;
+  }
   if (
     params.pluginConfig?.sessionPersistencePolicy === "scrub" ||
     params.pluginConfig?.sessionPersistencePolicy === "placeholder" ||
@@ -1017,7 +1565,7 @@ export function resolveRuntimeConfig(params: {
     ]);
   }
 
-  pruneExpired(next);
+  pruneExpired(globalReplacementState, next);
   return next;
 }
 
@@ -1047,17 +1595,20 @@ export function resolveToolRestoreMode(
   return config.defaultToolRestoreMode;
 }
 
-export function sanitizePayload<T>(value: T, config: RuntimeConfig): T {
-  return mapStructuredStrings(value, (text, context) => sanitizeText(text, config, context)) as T;
+export function sanitizePayload<T>(value: T, config: RuntimeConfig, scope?: ReplacementScope): T {
+  return mapStructuredStrings(value, (text, context) =>
+    sanitizeText(text, config, scope, context),
+  ) as T;
 }
 
 export function restorePayload<T>(
   value: T,
   config: RuntimeConfig,
+  scope?: ReplacementScope,
 ): { value: T; unresolved: string[] } {
   const unresolved = new Set<string>();
   const next = mapStructuredStrings(value, (text) => {
-    const restored = restoreText(text, config);
+    const restored = restoreText(text, config, scope);
     for (const placeholder of restored.unresolved) {
       unresolved.add(placeholder);
     }
@@ -1069,9 +1620,10 @@ export function restorePayload<T>(
 function restoreRoutingValue(
   value: unknown,
   config: RuntimeConfig,
+  scope?: ReplacementScope,
 ): { value: unknown; unresolved: string[] } {
   if (typeof value === "string") {
-    return restoreText(value, config);
+    return restoreText(value, config, scope);
   }
   if (Array.isArray(value)) {
     let changed = false;
@@ -1080,7 +1632,7 @@ function restoreRoutingValue(
       if (typeof entry !== "string") {
         return entry;
       }
-      const restored = restoreText(entry, config);
+      const restored = restoreText(entry, config, scope);
       changed ||= restored.value !== entry;
       for (const placeholder of restored.unresolved) {
         unresolved.add(placeholder);
@@ -1098,6 +1650,7 @@ function restoreRoutingValue(
 export function restoreMessageRoutingParams<T extends Record<string, unknown>>(
   params: T,
   config: RuntimeConfig,
+  scope?: ReplacementScope,
 ): { params: T; unresolved: string[] } {
   let changed = false;
   const unresolved = new Set<string>();
@@ -1106,7 +1659,7 @@ export function restoreMessageRoutingParams<T extends Record<string, unknown>>(
     if (!MESSAGE_ROUTING_KEY_SET.has(normalizeStructuredKey(key))) {
       continue;
     }
-    const restored = restoreRoutingValue(value, config);
+    const restored = restoreRoutingValue(value, config, scope);
     if (restored.value !== value) {
       changed = true;
       next[key] = restored.value;
@@ -1124,6 +1677,7 @@ export function restoreMessageRoutingParams<T extends Record<string, unknown>>(
 function restoreHttpUrlsInText(
   text: string,
   config: RuntimeConfig,
+  scope?: ReplacementScope,
 ): { value: string; unresolved: string[] } {
   if (!text) {
     return { value: text, unresolved: [] };
@@ -1137,7 +1691,7 @@ function restoreHttpUrlsInText(
   let output = "";
   for (const range of ranges) {
     output += text.slice(cursor, range.start);
-    const restored = restoreText(text.slice(range.start, range.end), config);
+    const restored = restoreText(text.slice(range.start, range.end), config, scope);
     for (const placeholder of restored.unresolved) {
       unresolved.add(placeholder);
     }
@@ -1151,9 +1705,13 @@ function restoreHttpUrlsInText(
 function restoreToolUrlValue(
   value: unknown,
   config: RuntimeConfig,
+  scope?: ReplacementScope,
 ): { value: unknown; unresolved: string[] } {
   if (typeof value === "string") {
-    return restoreHttpUrlsInText(value, config);
+    if (isSinglePlaceholderToken(value)) {
+      return restoreText(value, config, scope);
+    }
+    return restoreHttpUrlsInText(value, config, scope);
   }
   if (Array.isArray(value)) {
     let changed = false;
@@ -1162,7 +1720,9 @@ function restoreToolUrlValue(
       if (typeof entry !== "string") {
         return entry;
       }
-      const restored = restoreHttpUrlsInText(entry, config);
+      const restored = isSinglePlaceholderToken(entry)
+        ? restoreText(entry, config, scope)
+        : restoreHttpUrlsInText(entry, config, scope);
       changed ||= restored.value !== entry;
       for (const placeholder of restored.unresolved) {
         unresolved.add(placeholder);
@@ -1181,6 +1741,7 @@ export function restoreToolUrlParams<T extends Record<string, unknown>>(
   toolName: string,
   params: T,
   config: RuntimeConfig,
+  scope?: ReplacementScope,
 ): { params: T; unresolved: string[] } {
   const normalizedToolName = toolName.trim().toLowerCase();
   let changed = false;
@@ -1192,7 +1753,7 @@ export function restoreToolUrlParams<T extends Record<string, unknown>>(
       if (!TOOL_URL_KEY_SET.has(normalizeStructuredKey(key))) {
         continue;
       }
-      const restored = restoreToolUrlValue(value, config);
+      const restored = restoreToolUrlValue(value, config, scope);
       if (restored.value !== value) {
         changed = true;
         next[key] = restored.value;
@@ -1209,7 +1770,7 @@ export function restoreToolUrlParams<T extends Record<string, unknown>>(
         if (!TOOL_URL_KEY_SET.has(normalizeStructuredKey(key))) {
           continue;
         }
-        const restored = restoreToolUrlValue(value, config);
+        const restored = restoreToolUrlValue(value, config, scope);
         if (restored.value !== value) {
           requestChanged = true;
           requestNext[key] = restored.value;
@@ -1231,7 +1792,7 @@ export function restoreToolUrlParams<T extends Record<string, unknown>>(
       if (typeof value !== "string") {
         continue;
       }
-      const restored = restoreHttpUrlsInText(value, config);
+      const restored = restoreHttpUrlsInText(value, config, scope);
       if (restored.value !== value) {
         changed = true;
         next[key] = restored.value;
@@ -1255,31 +1816,61 @@ export function scrubPlaceholders(text: string, config: RuntimeConfig): string {
   return scrubText(text);
 }
 
-export function sanitizeOutgoingMessage(text: string, config: RuntimeConfig): string {
+export function sanitizeOutgoingMessage(
+  text: string,
+  config: RuntimeConfig,
+  scope?: ReplacementScope,
+): string {
   if (config.messagePlaceholderPolicy === "passthrough") {
     return text;
   }
   if (config.messagePlaceholderPolicy === "scrub") {
-    return sanitizeTextForPersistence(text, config, "scrub");
+    return sanitizeTextForPersistence(text, config, "scrub", scope);
   }
   if (config.messagePlaceholderPolicy === "placeholder") {
-    return sanitizeTextForPersistence(text, config, "placeholder");
+    return sanitizeTextForPersistence(text, config, "placeholder", scope);
   }
-  const restored = restoreText(text, config);
-  return scrubText(restored.value);
+  const restored = restoreText(text, config, scope);
+  return restored.value;
 }
 
 function scrubDetectedText(
   text: string,
   config: RuntimeConfig,
   policy: PersistencePolicy,
+  scope?: ReplacementScope,
   context?: StringTransformContext,
 ): string {
   if (!text) {
     return text;
   }
-  const matches = buildMatches(text, config, context);
-  const redacted = redactWithMatches(text, matches, (match) => redactMatch(match, config, policy));
+  const normalizedText = transformExplicitPiiMarkers(text, (marker) => {
+    if (isSinglePlaceholderToken(marker.value)) {
+      const normalizedValue = policy === "scrub" ? scrubText(marker.value) : marker.value;
+      return `${marker.normalizedKey}=${normalizedValue}`;
+    }
+    if (isSingleScrubbedPlaceholder(marker.value)) {
+      const normalizedValue = policy === "placeholder" ? marker.value : scrubText(marker.value);
+      return `${marker.normalizedKey}=${normalizedValue}`;
+    }
+    const replacement = redactMatch(
+      {
+        kind: marker.kind,
+        start: marker.start,
+        end: marker.end,
+        value: marker.value,
+        labels: [marker.key, marker.normalizedKey],
+      },
+      config,
+      policy,
+      scope,
+    );
+    return `${marker.normalizedKey}=${replacement}`;
+  });
+  const matches = buildMatches(normalizedText, config, context);
+  const redacted = redactWithMatches(normalizedText, matches, (match) =>
+    redactMatch(match, config, policy, scope),
+  );
   return policy === "placeholder" ? redacted : scrubText(redacted);
 }
 
@@ -1287,12 +1878,13 @@ function sanitizeTextForPersistence(
   text: string,
   config: RuntimeConfig,
   policy: PersistencePolicy,
+  scope?: ReplacementScope,
   context?: StringTransformContext,
 ): string {
   if (!text || policy === "passthrough") {
     return text;
   }
-  return scrubDetectedText(text, config, policy, context);
+  return scrubDetectedText(text, config, policy, scope, context);
 }
 
 function normalizePathForMatch(value: string): string {
@@ -1381,6 +1973,7 @@ type ApplyPatchGuardResult = { blockReason?: string };
 function sanitizeApplyPatchForMemory(
   input: string,
   config: RuntimeConfig,
+  scope?: ReplacementScope,
 ): ApplyPatchSanitizationResult {
   const lines = input.split("\n");
   const output: string[] = [];
@@ -1459,6 +2052,7 @@ function sanitizeApplyPatchForMemory(
         line.slice(1),
         config,
         config.memoryPersistencePolicy,
+        scope,
       );
       const nextLine = `+${sanitized}`;
       if (nextLine !== line) {
@@ -1538,6 +2132,7 @@ export function sanitizeToolParamsForMemory<T extends Record<string, unknown>>(
   toolName: string,
   params: T,
   config: RuntimeConfig,
+  scope?: ReplacementScope,
 ): { params: T; changed: boolean; blockReason?: string } {
   if (config.memoryPersistencePolicy === "passthrough") {
     return { params, changed: false };
@@ -1553,7 +2148,12 @@ export function sanitizeToolParamsForMemory<T extends Record<string, unknown>>(
     if (content === undefined) {
       return { params, changed: false };
     }
-    const nextContent = sanitizeTextForPersistence(content, config, config.memoryPersistencePolicy);
+    const nextContent = sanitizeTextForPersistence(
+      content,
+      config,
+      config.memoryPersistencePolicy,
+      scope,
+    );
     if (nextContent === content) {
       return { params, changed: false };
     }
@@ -1575,7 +2175,12 @@ export function sanitizeToolParamsForMemory<T extends Record<string, unknown>>(
     if (newText === undefined) {
       return { params, changed: false };
     }
-    const nextText = sanitizeTextForPersistence(newText, config, config.memoryPersistencePolicy);
+    const nextText = sanitizeTextForPersistence(
+      newText,
+      config,
+      config.memoryPersistencePolicy,
+      scope,
+    );
     if (nextText === newText) {
       return { params, changed: false };
     }
@@ -1593,7 +2198,7 @@ export function sanitizeToolParamsForMemory<T extends Record<string, unknown>>(
     if (input === undefined) {
       return { params, changed: false };
     }
-    const next = sanitizeApplyPatchForMemory(input, config);
+    const next = sanitizeApplyPatchForMemory(input, config, scope);
     if ("blockReason" in next && next.blockReason) {
       return { params, changed: false, blockReason: next.blockReason };
     }
@@ -1670,8 +2275,12 @@ export function guardToolParamsForProtectedConfigs<T extends Record<string, unkn
   return { params, changed: false };
 }
 
-export function sanitizePayloadForSession<T>(value: T, config: RuntimeConfig): T {
+export function sanitizePayloadForSession<T>(
+  value: T,
+  config: RuntimeConfig,
+  scope?: ReplacementScope,
+): T {
   return mapStructuredStrings(value, (text, context) =>
-    sanitizeTextForPersistence(text, config, config.sessionPersistencePolicy, context),
+    sanitizeTextForPersistence(text, config, config.sessionPersistencePolicy, scope, context),
   ) as T;
 }

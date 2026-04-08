@@ -12,6 +12,7 @@ import {
   sanitizeToolParamsForMemory,
   type PrivacyProxyConfig,
 } from "./runtime/privacy.ts";
+import { createRuntimePiiTrace } from "./runtime/pii-trace.ts";
 
 const LEGACY_PROVIDER_FALLBACK = ["codex", "bailian", "respyun", "edu"] as const;
 const DEBUG_HTTP_URL_RE = /\bhttps?:\/\/[^\s<>"'`]+/gi;
@@ -35,6 +36,15 @@ const DEBUG_PARAM_KEYS = [
   "query",
 ];
 const DEBUG_URL_PARAM_KEYS = ["url", "targetUrl", "href", "link"] as const;
+const DELIVERY_RESTORE_CACHE_TTL_MS = 5 * 60 * 1000;
+const REPLY_TO_CURRENT_PREFIX_RE = /^\[\[reply_to_current\]\]\s*/;
+
+type DeliveryRestoreCacheEntry = {
+  restored: string;
+  updatedAt: number;
+};
+
+const deliveryRestoreCache = new Map<string, DeliveryRestoreCacheEntry>();
 
 function normalizeProviderIds(values: readonly string[]): string[] {
   const unique = new Map<string, string>();
@@ -178,6 +188,30 @@ function pickExecDebugParams(value: unknown): Record<string, unknown> | undefine
   return Object.keys(picked).length > 0 ? picked : undefined;
 }
 
+function summarizeDebugText(text: string): {
+  placeholderCount: number;
+  scrubbedCount: number;
+  urlCount: number;
+} {
+  let placeholderCount = 0;
+  let scrubbedCount = 0;
+  for (const match of text.matchAll(DEBUG_PII_PLACEHOLDER_RE)) {
+    if (match[0]) {
+      placeholderCount += 1;
+    }
+  }
+  for (const match of text.matchAll(DEBUG_SCRUBBED_PLACEHOLDER_RE)) {
+    if (match[0]) {
+      scrubbedCount += 1;
+    }
+  }
+  const urlCount = [...text.matchAll(DEBUG_HTTP_URL_RE)].filter((match) => Boolean(match[0])).length;
+  DEBUG_HTTP_URL_RE.lastIndex = 0;
+  DEBUG_PII_PLACEHOLDER_RE.lastIndex = 0;
+  DEBUG_SCRUBBED_PLACEHOLDER_RE.lastIndex = 0;
+  return { placeholderCount, scrubbedCount, urlCount };
+}
+
 function pickToolDebugParams(
   toolName: string,
   value: unknown,
@@ -193,6 +227,63 @@ function pickToolDebugParams(
     return pickExecDebugParams(value);
   }
   return undefined;
+}
+
+function shouldRestoreOutgoingMessage(params: {
+  runtimeConfig: { restoreDiscordOutboundMessages: boolean };
+  metadata: unknown;
+}): boolean {
+  if (params.runtimeConfig.restoreDiscordOutboundMessages) {
+    return true;
+  }
+  if (!isPlainObject(params.metadata)) {
+    return true;
+  }
+  return params.metadata.channel !== "discord";
+}
+
+function pruneDeliveryRestoreCache(): void {
+  const cutoff = Date.now() - DELIVERY_RESTORE_CACHE_TTL_MS;
+  for (const [key, entry] of deliveryRestoreCache) {
+    if (entry.updatedAt >= cutoff) {
+      continue;
+    }
+    deliveryRestoreCache.delete(key);
+  }
+}
+
+function cacheDeliveryRestoreVariant(raw: string, restored: string): void {
+  if (!raw || raw === restored) {
+    return;
+  }
+  deliveryRestoreCache.set(raw, {
+    restored,
+    updatedAt: Date.now(),
+  });
+}
+
+function cacheDeliveryRestore(raw: string, restored: string): void {
+  pruneDeliveryRestoreCache();
+  cacheDeliveryRestoreVariant(raw, restored);
+
+  const rawWithoutReplyPrefix = raw.replace(REPLY_TO_CURRENT_PREFIX_RE, "");
+  const restoredWithoutReplyPrefix = restored.replace(REPLY_TO_CURRENT_PREFIX_RE, "");
+  if (
+    rawWithoutReplyPrefix !== raw ||
+    restoredWithoutReplyPrefix !== restored
+  ) {
+    cacheDeliveryRestoreVariant(rawWithoutReplyPrefix, restoredWithoutReplyPrefix);
+  }
+}
+
+function lookupDeliveryRestore(raw: string): string | null {
+  pruneDeliveryRestoreCache();
+  const entry = deliveryRestoreCache.get(raw);
+  if (!entry) {
+    return null;
+  }
+  entry.updatedAt = Date.now();
+  return entry.restored;
 }
 
 function debugRestoreLog(params: {
@@ -221,9 +312,11 @@ export default definePluginEntry({
   description: "Runtime PII redaction and reversible restore for custom model providers",
   register(api) {
     const pluginConfig = (api.pluginConfig ?? {}) as PrivacyProxyConfig;
-    const runtimeConfig = resolveRuntimeConfig({
+    const runtimeConfig = resolveRuntimeConfig({ pluginConfig });
+    const piiTrace = createRuntimePiiTrace({
       pluginConfig,
-      privacyPii: api.config?.privacy?.pii,
+      env: process.env,
+      logger: api.logger,
     });
 
     for (
@@ -236,17 +329,55 @@ export default definePluginEntry({
         id: providerId,
         label: labelForProvider(providerId),
         auth: [],
-        wrapStreamFn: ({ streamFn }) => {
+        wrapStreamFn: ({ streamFn, workspaceDir }) => {
           if (!streamFn) {
             return undefined;
           }
-          return (model, context, options) =>
-            streamFn(model, sanitizePayload(context, runtimeConfig), options);
+          return (model, context, options) => {
+            // Keep provider wrapping compatible with upstream plugin SDK types.
+            // The global placeholder registry is sufficient for restore, so
+            // provider-side sanitization no longer depends on session scope.
+            const sanitizedContext = sanitizePayload(context, runtimeConfig);
+            piiTrace?.recordOutbound({
+              provider: providerId,
+              modelId: typeof model?.id === "string" ? model.id : undefined,
+              modelApi: typeof model?.api === "string" ? model.api : undefined,
+              workspaceDir,
+              context: sanitizedContext,
+            });
+            return streamFn(model, sanitizedContext, options);
+          };
         },
       });
     }
 
-    api.on("before_tool_call", async (event) => {
+    api.on("llm_output", (event, ctx) => {
+      const scope = {
+        sessionId: event.sessionId,
+      };
+      const restoredTexts = event.assistantTexts.map((text) =>
+        sanitizeOutgoingMessage(text, runtimeConfig, scope),
+      );
+      const changed = restoredTexts.some((text, index) => text !== event.assistantTexts[index]);
+      for (const [index, restoredText] of restoredTexts.entries()) {
+        cacheDeliveryRestore(event.assistantTexts[index] ?? "", restoredText);
+      }
+      piiTrace?.recordRestoredOutput({
+        runId: event.runId,
+        sessionId: event.sessionId,
+        provider: event.provider,
+        modelId: event.model,
+        workspaceDir: ctx.workspaceDir,
+        assistantTexts: restoredTexts,
+        note: changed ? "restored-for-delivery" : "unchanged-for-delivery",
+      });
+    });
+
+    api.on("before_tool_call", async (event, ctx) => {
+      const scope = {
+        sessionKey: ctx.sessionKey,
+        sessionId: ctx.sessionId,
+      };
       const restoreMode = resolveToolRestoreMode(event.toolName, event.params, runtimeConfig);
       debugRestoreLog({
         enabled: runtimeConfig.debugToolRestore,
@@ -259,7 +390,7 @@ export default definePluginEntry({
       const toolParams =
         restoreMode === "restore"
           ? (() => {
-              const restored = restorePayload(event.params, runtimeConfig);
+              const restored = restorePayload(event.params, runtimeConfig, scope);
               debugRestoreLog({
                 enabled: runtimeConfig.debugToolRestore,
                 logger: api.logger,
@@ -289,7 +420,10 @@ export default definePluginEntry({
             })()
           : {
               block: false as const,
-              params: sanitizePayload(event.params, runtimeConfig) as Record<string, unknown>,
+              params: sanitizePayload(event.params, runtimeConfig, scope) as Record<
+                string,
+                unknown
+              >,
             };
       debugRestoreLog({
         enabled: runtimeConfig.debugToolRestore,
@@ -311,6 +445,7 @@ export default definePluginEntry({
               const restored = restoreMessageRoutingParams(
                 toolParams.params as Record<string, unknown>,
                 runtimeConfig,
+                scope,
               );
               debugRestoreLog({
                 enabled: runtimeConfig.debugToolRestore,
@@ -354,6 +489,7 @@ export default definePluginEntry({
           event.toolName,
           routedParams.params as Record<string, unknown>,
           runtimeConfig,
+          scope,
         );
         debugRestoreLog({
           enabled: runtimeConfig.debugToolRestore,
@@ -392,6 +528,7 @@ export default definePluginEntry({
         event.toolName,
         urlParams.params,
         runtimeConfig,
+        scope,
       );
       if (memoryParams.blockReason) {
         if (runtimeConfig.debugToolRestore && event.toolName.trim().toLowerCase() === "message") {
@@ -433,7 +570,27 @@ export default definePluginEntry({
     });
 
     api.on("message_sending", async (event) => {
-      const nextContent = sanitizeOutgoingMessage(event.content, runtimeConfig);
+      if (
+        !shouldRestoreOutgoingMessage({
+          runtimeConfig,
+          metadata: event.metadata,
+        })
+      ) {
+        return;
+      }
+      if (runtimeConfig.debugToolRestore) {
+        api.logger.info?.(
+          `[privacy-proxy] restore-debug stage=message_sending:incoming text=${JSON.stringify(summarizeDebugText(event.content))}`,
+        );
+      }
+      const cachedContent = lookupDeliveryRestore(event.content);
+      const nextContent =
+        cachedContent ?? sanitizeOutgoingMessage(event.content, runtimeConfig);
+      if (runtimeConfig.debugToolRestore) {
+        api.logger.info?.(
+          `[privacy-proxy] restore-debug stage=message_sending:outgoing source=${cachedContent ? "llm_output_cache" : "direct"} changed=${nextContent !== event.content} text=${JSON.stringify(summarizeDebugText(nextContent))}`,
+        );
+      }
       if (nextContent === event.content) {
         return;
       }
@@ -442,8 +599,10 @@ export default definePluginEntry({
       };
     });
 
-    api.on("before_message_write", (event) => {
-      const nextMessage = sanitizePayloadForSession(event.message, runtimeConfig);
+    api.on("before_message_write", (event, ctx) => {
+      const nextMessage = sanitizePayloadForSession(event.message, runtimeConfig, {
+        sessionKey: ctx.sessionKey,
+      });
       if (nextMessage === event.message) {
         return;
       }
